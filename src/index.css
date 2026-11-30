@@ -1,0 +1,81 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Cairo', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    min-height: 100vh;
+    overflow-x: hidden;
+    background:
+      radial-gradient(circle at 15% 15%, rgba(56, 189, 248, 0.16) 0%, transparent 42%),
+      radial-gradient(circle at 85% 20%, rgba(37, 99, 235, 0.25) 0%, transparent 45%),
+      radial-gradient(circle at 50% 95%, rgba(17, 70, 181, 0.35) 0%, transparent 50%),
+      linear-gradient(145deg, #061433 0%, #0B2A6F 52%, #1146B5 100%);
+    background-attachment: fixed;
+    color: #F8FAFC;
+  }
+
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+.fluent-glass {
+  background: rgba(14, 42, 105, 0.48);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    0 16px 40px -12px rgba(2, 8, 28, 0.55),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.14);
+}
+
+.fluent-glass-subtle {
+  background: rgba(10, 32, 84, 0.42);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.fluent-glass-subtle:hover {
+  border-color: rgba(147, 197, 253, 0.38);
+  background: rgba(16, 48, 120, 0.54);
+}
+
+.fluent-modal {
+  background: rgba(8, 24, 66, 0.86);
+  backdrop-filter: blur(28px) saturate(170%);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 24px 64px -12px rgba(2, 6, 23, 0.8),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.18);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
