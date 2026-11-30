@@ -416,15 +416,115 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && reqUrl.pathname === '/extract-firmware') {
+      const body = await readJsonBody(req);
+      const vid = String(body.vid || '').trim();
+      const pid = String(body.pid || '').trim();
+      const controller = String(body.controller || '').trim();
+      const driveLetter = validateDriveLetter(body.driveLetter || '');
+
+      const pnpDrivers = await runPowerShellJson(
+        "Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -match 'USBSTOR|USB\\\\\\\\VID_' } | Select-Object DeviceName, DeviceID, DriverVersion, DriverDate, InfName, Manufacturer, HardwareID | ConvertTo-Json -Compress"
+      ).catch(() => []);
+
+      const matching = pnpDrivers.filter((d) => {
+        const idStr = String(d.DeviceID || '').toUpperCase();
+        if (vid && !idStr.includes(vid.replace(/^0x/i, '').toUpperCase())) return false;
+        if (pid && !idStr.includes(pid.replace(/^0x/i, '').toUpperCase())) return false;
+        return true;
+      });
+      const chosen = matching[0] || pnpDrivers[0] || null;
+
+      let infText = '';
+      if (chosen?.InfName) {
+        const infPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'INF', String(chosen.InfName));
+        if (fs.existsSync(infPath)) {
+          infText = await fsp.readFile(infPath, 'utf8').catch(() => '');
+        }
+      }
+
+      const { drives, usbDevices } = await getWindowsDrivesAndUsb();
+      const matchedDrive = driveLetter ? drives.find((d) => d.driveLetter === driveLetter) : drives.find((d) => !d.isSystemDrive);
+      const matchedUsb = usbDevices[0] || null;
+
+      const driverDateStr = String(chosen?.DriverDate || '');
+      const yearMatch = driverDateStr.match(/^(\d{4})/);
+      const extractedVid = vid || matchedUsb?.vid || 'غير محدد';
+      const extractedPid = pid || matchedUsb?.pid || 'غير محدد';
+      const extractedController = controller || matchedUsb?.controllerId || String(chosen?.DeviceID || 'غير محدد');
+      const extractedVersion = String(chosen?.DriverVersion || matchedUsb?.firmwareRevision || 'غير محدد');
+      const extractedYear = yearMatch ? yearMatch[1] : 'غير محدد';
+
+      const payloadObj = {
+        format: 'FlashMaster-Firmware-Extract-v1',
+        extractedAt: new Date().toISOString(),
+        hardware: {
+          vid: extractedVid,
+          pid: extractedPid,
+          controller: extractedController,
+          manufacturer: chosen?.Manufacturer || matchedUsb?.manufacturer || 'غير محدد',
+          product: chosen?.DeviceName || matchedUsb?.product || 'غير محدد',
+          serialNumber: matchedUsb?.serialNumber || 'غير متاح',
+          firmwareRevision: matchedUsb?.firmwareRevision || 'غير محدد',
+        },
+        windowsDriver: chosen || null,
+        volume: matchedDrive || null,
+        infContent: infText ? infText.slice(0, 65536) : null,
+        rawNandRomNotice:
+          'تم استخراج بيانات الشريحة والتعريف النظامي (.inf / PnP) الحقيقية. تفريغ ذاكرة ROM الداخلية الخام يتطلب أداة المصنع (MPTool) الخاصة بالشريحة.',
+      };
+
+      const rawJsonBuf = Buffer.from(JSON.stringify(payloadObj, null, 2), 'utf8');
+      const sha256 = crypto.createHash('sha256').update(rawJsonBuf).digest('hex').toLowerCase();
+      const safeVid = extractedVid.replace(/[^0-9A-Za-z]/g, '') || 'USB';
+      const safePid = extractedPid.replace(/[^0-9A-Za-z]/g, '') || 'DEV';
+      const fileName = \`firmware_\${safeVid}_\${safePid}_\${Date.now()}.fmpkg.json\`;
+
+      sendJson(res, 200, {
+        ok: true,
+        fileName,
+        base64Data: rawJsonBuf.toString('base64'),
+        sizeBytes: rawJsonBuf.length,
+        sha256,
+        metadata: {
+          vid: extractedVid,
+          pid: extractedPid,
+          controller: extractedController,
+          version: extractedVersion,
+          releaseYear: extractedYear,
+          notes: payloadObj.rawNandRomNotice,
+        },
+      });
+      return;
+    }
+
     if (req.method === 'POST' && reqUrl.pathname === '/flash-firmware') {
       const body = await readJsonBody(req);
-      const packagePath = path.resolve(String(body.packagePath || ''));
+      const packagePath = body.packagePath ? path.resolve(String(body.packagePath)) : '';
       const expectedSha256 = String(body.expectedSha256 || '').trim().toLowerCase();
-      if (!fs.existsSync(packagePath)) {
-        sendJson(res, 404, { error: 'ملف أداة السوفت غير موجود في المسار المحدد.' });
+      const fileBase64 = typeof body.fileBase64 === 'string' ? body.fileBase64 : '';
+      const fileName = typeof body.fileName === 'string' ? path.basename(body.fileName) : '';
+
+      let targetExecPath = packagePath;
+      let fileBuf;
+
+      if (packagePath) {
+        if (!fs.existsSync(packagePath)) {
+          sendJson(res, 404, { error: 'ملف أداة السوفت غير موجود في المسار المحدد.' });
+          return;
+        }
+        fileBuf = await fsp.readFile(packagePath);
+      } else if (fileBase64 && fileName) {
+        fileBuf = Buffer.from(fileBase64, 'base64');
+        const tempDir = path.join(os.tmpdir(), 'flashmaster_fw');
+        await fsp.mkdir(tempDir, { recursive: true });
+        targetExecPath = path.join(tempDir, fileName);
+        await fsp.writeFile(targetExecPath, fileBuf);
+      } else {
+        sendJson(res, 400, { error: 'يرجى تحديد ملف السوفت وير أو مساره للتثبيت.' });
         return;
       }
-      const fileBuf = await fsp.readFile(packagePath);
+
       const actualSha256 = crypto.createHash('sha256').update(fileBuf).digest('hex').toLowerCase();
       if (expectedSha256 && actualSha256 !== expectedSha256) {
         sendJson(res, 400, {
@@ -433,14 +533,17 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
-      const ext = path.extname(packagePath).toLowerCase();
+      const ext = path.extname(targetExecPath).toLowerCase();
       if (ext !== '.exe' && ext !== '.msi') {
-        sendJson(res, 400, { error: 'يُسمح فقط بتشغيل أدوات التحديث التنفيذية (.exe / .msi) الموثقة.' });
+        sendJson(res, 400, {
+          error: 'ملف البيانات المستخرج (.json / .bin) هو حزمة توصيف/بيانات فقط؛ التثبيت الفعلي على الشريحة يتطلب أداة تحديث تنفيذية (.exe / .msi) مطابقة للمتحكم.',
+          actualSha256,
+        });
         return;
       }
-      const child = spawn(packagePath, [], { detached: true, stdio: 'ignore' });
+      const child = spawn(targetExecPath, [], { detached: true, stdio: 'ignore' });
       child.unref();
-      sendJson(res, 200, { ok: true, actualSha256, message: 'تم التحقق وتشغيل أداة السوفت بنجاح.' });
+      sendJson(res, 200, { ok: true, actualSha256, message: 'تم التحقق من SHA-256 وتشغيل أداة السوفت بنجاح.' });
       return;
     }
 

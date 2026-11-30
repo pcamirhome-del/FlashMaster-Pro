@@ -129,3 +129,38 @@ export interface FormatLogEntry {
   status: string;
   timestamp: number;
 }
+
+export interface SavedFirmwareItem {
+  id: string;
+  fileName: string;
+  vid: string;
+  pid: string;
+  controller: string;
+  version: string;
+  releaseYear: string;
+  extractedAt: number;
+  sizeBytes: number;
+  sha256: string;
+  sourceType: 'extracted' | 'imported' | 'descriptor';
+  fileBuffer: ArrayBuffer;
+  localBridgePath?: string;
+}
+
+export interface FirmwareExtractionResult {
+  ok: boolean;
+  fileName?: string;
+  base64Data?: string;
+  sizeBytes?: number;
+  sha256?: string;
+  savedPath?: string;
+  metadata?: {
+    vid: string;
+    pid: string;
+    controller: string;
+    version: string;
+    releaseYear: string;
+    notes: string;
+  };
+  error?: string;
+}
+

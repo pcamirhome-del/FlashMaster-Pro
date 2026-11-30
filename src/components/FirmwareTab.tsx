@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cpu,
   Search,
@@ -10,26 +10,63 @@ import {
   AlertTriangle,
   Usb,
   Upload,
+  Download,
+  Settings2,
+  FolderArchive,
+  FilePlus2,
+  Trash2,
+  X,
+  HardDriveDownload,
 } from 'lucide-react';
 import type {
   BridgeStatus,
   DiagnosticReport,
+  FirmwareExtractionResult,
   FirmwareSearchResult,
   RepairSearchResult,
+  SavedFirmwareItem,
   UsbHardwareInfo,
 } from '../types/flashmaster';
+import type { DirectorySummary } from '../hooks/useFileSystem';
 import { BridgeRequiredBadge } from './BridgeRequiredBadge';
+import {
+  getSavedGeminiKey,
+  saveGeminiKey,
+  searchFirmwareFree,
+  searchRootCauseRepairFree,
+} from '../services/freeSearchService';
+import {
+  arrayBufferToBase64,
+  base64ToArrayBuffer,
+  computeSha256Hex,
+  deleteFirmwareItem,
+  listFirmwareItems,
+  saveFirmwareItem,
+} from '../utils/firmwareLibraryStorage';
+import { formatBytes, formatDateAr } from '../utils/fileClassification';
 
 interface FirmwareTabProps {
   usbInfo: UsbHardwareInfo;
   bridge: BridgeStatus;
   rootHandle: FileSystemDirectoryHandle | null;
+  summary: DirectorySummary | null;
   onRequestWebUsb: () => void;
   onSetManualUsb: (partial: Partial<UsbHardwareInfo>) => void;
   onRunIntegrityScan: () => Promise<DiagnosticReport>;
   onRunBridgeChkdsk: (driveLetter: string) => Promise<{ ok: boolean; output?: string; error?: string }>;
   onRepairVolume: (driveLetter: string) => Promise<{ ok: boolean; output?: string; error?: string }>;
-  onFlashFirmware: (packagePath: string, expectedSha256: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  onExtractFirmware: (params: {
+    driveLetter?: string;
+    vid?: string;
+    pid?: string;
+    controller?: string;
+  }) => Promise<FirmwareExtractionResult>;
+  onFlashFirmware: (params: {
+    packagePath?: string;
+    expectedSha256?: string;
+    fileBase64?: string;
+    fileName?: string;
+  }) => Promise<{ ok: boolean; message?: string; actualSha256?: string; error?: string }>;
   onOpenBridgeModal: () => void;
   onMountDrive: () => void;
 }
@@ -38,11 +75,13 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
   usbInfo,
   bridge,
   rootHandle,
+  summary,
   onRequestWebUsb,
   onSetManualUsb,
   onRunIntegrityScan,
   onRunBridgeChkdsk,
   onRepairVolume,
+  onExtractFirmware,
   onFlashFirmware,
   onOpenBridgeModal,
   onMountDrive,
@@ -58,15 +97,30 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
   const [manualController, setManualController] = useState(effectiveUsb.controllerId || '');
   const [manualProduct, setManualProduct] = useState(effectiveUsb.product || '');
 
+  // Free Search Settings Modal (Optional Gemini key in localStorage)
+  const [searchSettingsOpen, setSearchSettingsOpen] = useState(false);
+  const [geminiKeyInput, setGeminiKeyInput] = useState(() => getSavedGeminiKey());
+  const [hasSavedKey, setHasSavedKey] = useState(() => Boolean(getSavedGeminiKey()));
+
+  // Firmware search state
   const [searchingFirmware, setSearchingFirmware] = useState(false);
   const [firmwareResult, setFirmwareResult] = useState<FirmwareSearchResult | null>(null);
+  const [searchEngineUsed, setSearchEngineUsed] = useState<string>('');
   const [firmwareSearchError, setFirmwareSearchError] = useState<string | null>(null);
 
   // Pre-flash safety inputs
   const [packagePath, setPackagePath] = useState('');
   const [expectedSha256, setExpectedSha256] = useState('');
   const [confirmVidMatch, setConfirmVidMatch] = useState(false);
-  const [flashStatus, setFlashStatus] = useState<string | null>(null);
+  const [flashStatus, setFlashStatus] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Firmware Extraction & Saved Library states
+  const [extracting, setExtracting] = useState(false);
+  const [extractProgressText, setExtractProgressText] = useState<string>('');
+  const [extractNotice, setExtractNotice] = useState<{ type: 'info' | 'success' | 'warn'; text: string } | null>(null);
+  const [savedLibrary, setSavedLibrary] = useState<SavedFirmwareItem[]>([]);
+  const [libraryActionMsg, setLibraryActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Diagnostics & Repair states
   const [scanningHealth, setScanningHealth] = useState(false);
@@ -84,6 +138,10 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
   const queryController = (manualController || effectiveUsb.controllerId).trim();
   const queryProduct = (manualProduct || effectiveUsb.product).trim();
 
+  useEffect(() => {
+    void listFirmwareItems().then(setSavedLibrary);
+  }, []);
+
   const handleSaveManual = () => {
     onSetManualUsb({
       vid: queryVid,
@@ -93,52 +151,368 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
     });
   };
 
+  const handleSaveSearchSettings = () => {
+    saveGeminiKey(geminiKeyInput);
+    setHasSavedKey(Boolean(geminiKeyInput.trim()));
+    setSearchSettingsOpen(false);
+  };
+
   const handleFirmwareSearch = async () => {
     setSearchingFirmware(true);
     setFirmwareSearchError(null);
     setFirmwareResult(null);
+    setSearchEngineUsed('');
     try {
-      const resp = await fetch('/api/firmware-search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          vid: queryVid,
-          pid: queryPid,
-          manufacturer: effectiveUsb.manufacturer,
-          product: queryProduct,
-          controller: queryController,
-          serial: effectiveUsb.serialNumber,
-        }),
+      const { result, engineUsed } = await searchFirmwareFree({
+        vid: queryVid,
+        pid: queryPid,
+        manufacturer: effectiveUsb.manufacturer,
+        product: queryProduct,
+        controller: queryController,
+        serial: effectiveUsb.serialNumber,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setFirmwareSearchError(data.error || 'تعذر إتمام البحث عن السوفت وير.');
-      } else {
-        setFirmwareResult(data as FirmwareSearchResult);
-      }
+      setFirmwareResult(result);
+      setSearchEngineUsed(engineUsed);
     } catch (err) {
-      setFirmwareSearchError(err instanceof Error ? err.message : 'فشل الاتصال بالخادم.');
+      setFirmwareSearchError(err instanceof Error ? err.message : 'تعذر إتمام البحث عن السوفت وير.');
     } finally {
       setSearchingFirmware(false);
     }
   };
 
+  const triggerDownloadBuffer = (buffer: ArrayBuffer, fileName: string, mime = 'application/octet-stream') => {
+    const blob = new Blob([buffer], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2500);
+  };
+
+  const saveBufferToChosenFolderOrDownload = async (buffer: ArrayBuffer, fileName: string) => {
+    if (window.showDirectoryPicker) {
+      try {
+        const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+        const fh = await dir.getFileHandle(fileName, { create: true });
+        const writable = await fh.createWritable();
+        await writable.write(buffer);
+        await writable.close();
+        return `تم حفظ الملف في المجلد المختار: ${dir.name}/${fileName}`;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          triggerDownloadBuffer(buffer, fileName);
+          return `تم تنزيل الملف مباشرة إلى جهازك: ${fileName}`;
+        }
+      }
+    }
+    triggerDownloadBuffer(buffer, fileName);
+    return `تم تنزيل الملف مباشرة إلى جهازك: ${fileName}`;
+  };
+
+  const handleExtractFirmware = async () => {
+    setExtractNotice(null);
+    setLibraryActionMsg(null);
+
+    if (!rootHandle && !bridge.connected && !queryVid && !queryPid) {
+      setExtractNotice({
+        type: 'warn',
+        text: 'يرجى اختيار الفلاشة أولاً أو قراءة شريحة USB / تشغيل المساعد المحلي قبل الاستخراج.',
+      });
+      return;
+    }
+
+    if (!bridge.connected) {
+      setExtractNotice({
+        type: 'warn',
+        text: 'استخراج السوفت وير الخام من شريحة المتحكم يتطلب تشغيل المساعد المحلي للكمبيوتر (local-bridge.mjs) على ويندوز. يمكنك تصدير توصيف العتاد الحقيقي (flash-device-info.json) أدناه أو تشغيل المساعد المحلي.',
+      });
+      return;
+    }
+
+    setExtracting(true);
+    try {
+      setExtractProgressText('1/3 جاري قراءة بيانات المتحكم والتعريفات من ويندوز...');
+      const targetLetter =
+        selectedBridgeDrive ||
+        bridge.drives.find((d) => !d.isSystemDrive)?.driveLetter ||
+        '';
+
+      const res = await onExtractFirmware({
+        driveLetter: targetLetter,
+        vid: queryVid,
+        pid: queryPid,
+        controller: queryController,
+      });
+
+      if (!res.ok || !res.base64Data || !res.fileName) {
+        throw new Error(res.error || 'فشل استخراج بيانات السوفت وير من المساعد المحلي.');
+      }
+
+      setExtractProgressText('2/3 جاري فك الحزمة وحساب بصمة SHA-256 الحقيقية...');
+      const buffer = base64ToArrayBuffer(res.base64Data);
+      const clientSha = await computeSha256Hex(buffer);
+
+      if (res.sha256 && res.sha256.toLowerCase() !== clientSha) {
+        throw new Error('تعارض في بصمة SHA-256 أثناء التحقق من الملف المستخرج.');
+      }
+
+      const item: SavedFirmwareItem = {
+        id: `fw-${Date.now()}`,
+        fileName: res.fileName,
+        vid: res.metadata?.vid || queryVid || 'غير محدد',
+        pid: res.metadata?.pid || queryPid || 'غير محدد',
+        controller: res.metadata?.controller || queryController || 'غير محدد',
+        version: res.metadata?.version || 'غير محدد',
+        releaseYear: res.metadata?.releaseYear || 'غير محدد',
+        extractedAt: Date.now(),
+        sizeBytes: buffer.byteLength,
+        sha256: clientSha,
+        sourceType: 'extracted',
+        fileBuffer: buffer,
+      };
+
+      await saveFirmwareItem(item);
+      setSavedLibrary(await listFirmwareItems());
+
+      setExtractProgressText('3/3 جاري حفظ الملف على جهازك...');
+      const savedLocationMsg = await saveBufferToChosenFolderOrDownload(buffer, res.fileName);
+
+      setExtractNotice({
+        type: 'success',
+        text: `تم استخراج وحفظ السوفت وير بنجاح (${savedLocationMsg}). ${res.metadata?.notes || ''}`,
+      });
+    } catch (err) {
+      setExtractNotice({
+        type: 'warn',
+        text: err instanceof Error ? err.message : 'تعذر إتمام عملية استخراج السوفت وير.',
+      });
+    } finally {
+      setExtracting(false);
+      setExtractProgressText('');
+    }
+  };
+
+  const handleExportBrowserHardwareDescriptor = async () => {
+    setExtractNotice(null);
+    const descriptor = {
+      format: 'FlashMaster-Browser-Hardware-Descriptor-v1',
+      exportedAt: new Date().toISOString(),
+      driveName: summary?.name || 'غير محدد',
+      hardware: {
+        vid: queryVid || 'غير محدد',
+        pid: queryPid || 'غير محدد',
+        manufacturer: effectiveUsb.manufacturer || 'غير محدد',
+        product: queryProduct || 'غير محدد',
+        serialNumber: effectiveUsb.serialNumber || 'غير متاح',
+        usbVersion: effectiveUsb.usbVersion || 'غير مقروء',
+        controller: queryController || 'غير محدد',
+      },
+      filesystemSummary: summary
+        ? {
+            totalFiles: summary.totalFiles,
+            totalFolders: summary.totalFolders,
+            totalUsedBytes: summary.totalUsedBytes,
+            earliestTimestampMs: summary.earliestTimestampMs,
+            latestTimestampMs: summary.latestTimestampMs,
+          }
+        : null,
+      note: 'بيانات حقيقية مرصودة عبر المتصفح فقط (بدون بيانات مصنّعة).',
+    };
+
+    const encoded = new TextEncoder().encode(JSON.stringify(descriptor, null, 2));
+    const buffer = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+    const sha256 = await computeSha256Hex(buffer);
+    const fileName = 'flash-device-info.json';
+
+    const item: SavedFirmwareItem = {
+      id: `desc-${Date.now()}`,
+      fileName,
+      vid: queryVid || 'غير محدد',
+      pid: queryPid || 'غير محدد',
+      controller: queryController || 'غير محدد',
+      version: effectiveUsb.firmwareRevision || 'غير محدد',
+      releaseYear: 'غير محدد',
+      extractedAt: Date.now(),
+      sizeBytes: buffer.byteLength,
+      sha256,
+      sourceType: 'descriptor',
+      fileBuffer: buffer,
+    };
+
+    await saveFirmwareItem(item);
+    setSavedLibrary(await listFirmwareItems());
+    const savedMsg = await saveBufferToChosenFolderOrDownload(buffer, fileName);
+    setExtractNotice({
+      type: 'info',
+      text: `تم تصدير توصيف الهاردوير الحقيقي وحفظه في المكتبة (${savedMsg}).`,
+    });
+  };
+
+  const handleImportFirmwareFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setLibraryActionMsg(null);
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const sha256 = await computeSha256Hex(buffer);
+
+      let parsedVid = queryVid || 'غير محدد';
+      let parsedPid = queryPid || 'غير محدد';
+      let parsedController = queryController || 'غير محدد';
+      let parsedVersion = 'غير محدد';
+      let parsedYear = 'غير محدد';
+
+      if (file.name.toLowerCase().endsWith('.json')) {
+        try {
+          const text = new TextDecoder().decode(buffer);
+          const json = JSON.parse(text) as {
+            hardware?: { vid?: string; pid?: string; controller?: string; firmwareRevision?: string };
+            windowsDriver?: { DriverVersion?: string; DriverDate?: string };
+          };
+          if (json.hardware?.vid) parsedVid = json.hardware.vid;
+          if (json.hardware?.pid) parsedPid = json.hardware.pid;
+          if (json.hardware?.controller) parsedController = json.hardware.controller;
+          if (json.windowsDriver?.DriverVersion) parsedVersion = json.windowsDriver.DriverVersion;
+          const ym = String(json.windowsDriver?.DriverDate || '').match(/^(\d{4})/);
+          if (ym) parsedYear = ym[1];
+        } catch {
+          // Non-structured JSON -> keep defaults
+        }
+      }
+
+      const item: SavedFirmwareItem = {
+        id: `imp-${Date.now()}`,
+        fileName: file.name,
+        vid: parsedVid,
+        pid: parsedPid,
+        controller: parsedController,
+        version: parsedVersion,
+        releaseYear: parsedYear,
+        extractedAt: Date.now(),
+        sizeBytes: buffer.byteLength,
+        sha256,
+        sourceType: 'imported',
+        fileBuffer: buffer,
+      };
+
+      await saveFirmwareItem(item);
+      setSavedLibrary(await listFirmwareItems());
+      setLibraryActionMsg({
+        ok: true,
+        text: `تم تحميل الملف "${file.name}" وحساب بصمة SHA-256 الحقيقية بنجاح.`,
+      });
+    } catch (err) {
+      setLibraryActionMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'تعذر قراءة الملف المختار.',
+      });
+    }
+  };
+
+  const handleInstallSavedItem = async (item: SavedFirmwareItem) => {
+    setLibraryActionMsg(null);
+
+    // 1. Re-verify SHA-256 integrity on actual stored bytes
+    const verifiedSha = await computeSha256Hex(item.fileBuffer);
+    if (verifiedSha !== item.sha256.toLowerCase()) {
+      setLibraryActionMsg({
+        ok: false,
+        text: `فشل التحقق من سلامة الملف "${item.fileName}": بصمة SHA-256 غير متطابقة!`,
+      });
+      return;
+    }
+
+    // 2. Check VID/PID compatibility if connected drive has known VID/PID
+    const itemVidClean = item.vid.replace(/^0x/i, '').toUpperCase();
+    const itemPidClean = item.pid.replace(/^0x/i, '').toUpperCase();
+    const activeVidClean = queryVid.replace(/^0x/i, '').toUpperCase();
+    const activePidClean = queryPid.replace(/^0x/i, '').toUpperCase();
+
+    if (
+      activeVidClean &&
+      itemVidClean &&
+      itemVidClean !== 'غير محدد' &&
+      activeVidClean !== itemVidClean
+    ) {
+      setLibraryActionMsg({
+        ok: false,
+        text: `تعارض توافق الهاردوير: VID الملف (${item.vid}) لا يطابق الفلاشة المتصلة (${queryVid}). تم منع التثبيت حمايةً للجهاز.`,
+      });
+      return;
+    }
+    if (
+      activePidClean &&
+      itemPidClean &&
+      itemPidClean !== 'غير محدد' &&
+      activePidClean !== itemPidClean
+    ) {
+      setLibraryActionMsg({
+        ok: false,
+        text: `تعارض توافق الهاردوير: PID الملف (${item.pid}) لا يطابق الفلاشة المتصلة (${queryPid}). تم منع التثبيت حمايةً للجهاز.`,
+      });
+      return;
+    }
+
+    // 3. Require Local Bridge for real flashing execution
+    if (!bridge.connected) {
+      setLibraryActionMsg({
+        ok: false,
+        text: 'تثبيت السوفت وير الفعلي يتطلب تشغيل المساعد المحلي للكمبيوتر (local-bridge.mjs) أولاً.',
+      });
+      return;
+    }
+
+    const base64 = arrayBufferToBase64(item.fileBuffer);
+    const res = await onFlashFirmware({
+      fileBase64: base64,
+      fileName: item.fileName,
+      expectedSha256: verifiedSha,
+    });
+
+    setLibraryActionMsg({
+      ok: res.ok,
+      text: res.ok
+        ? res.message || 'تم التحقق من SHA-256 وتشغيل أداة التثبيت بنجاح.'
+        : res.error || 'تعذر تنفيذ التثبيت.',
+    });
+  };
+
   const handleInstallFirmware = async () => {
     setFlashStatus(null);
     if (!bridge.connected) {
-      setFlashStatus('يتطلب تشغيل المساعد المحلي للكمبيوتر لتنفيذ التثبيت الآمن على شريحة الهاردوير.');
+      setFlashStatus({
+        ok: false,
+        text: 'يتطلب تشغيل المساعد المحلي للكمبيوتر لتنفيذ التثبيت الآمن على شريحة الهاردوير.',
+      });
       return;
     }
     if (!confirmVidMatch || !queryVid || !queryPid) {
-      setFlashStatus('تم حظر التثبيت: يجب تأكيد تطابق معرّف VID و PID قبل تشغيل أداة السوفت لتجنب تلف الفلاشة.');
+      setFlashStatus({
+        ok: false,
+        text: 'تم حظر التثبيت: يجب تأكيد تطابق معرّف VID و PID قبل تشغيل أداة السوفت لتجنب تلف الفلاشة.',
+      });
       return;
     }
     if (!packagePath.trim()) {
-      setFlashStatus('يرجى إدخال المسار المحلي لملف أداة السوفت الموثق (.exe / .msi) الذي قمت بتحميله من المصدر.');
+      setFlashStatus({
+        ok: false,
+        text: 'يرجى إدخال المسار المحلي لملف أداة السوفت الموثق (.exe / .msi) الذي قمت بتحميله من المصدر.',
+      });
       return;
     }
-    const res = await onFlashFirmware(packagePath.trim(), expectedSha256.trim());
-    setFlashStatus(res.ok ? res.message || 'تم تشغيل أداة التحديث.' : res.error || 'فشل التحقق قبل التثبيت.');
+    const res = await onFlashFirmware({
+      packagePath: packagePath.trim(),
+      expectedSha256: expectedSha256.trim(),
+    });
+    setFlashStatus({
+      ok: res.ok,
+      text: res.ok ? res.message || 'تم تشغيل أداة التحديث.' : res.error || 'فشل التحقق قبل التثبيت.',
+    });
   };
 
   const handleHealthScan = async () => {
@@ -205,27 +579,19 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
     const logs: string[] = [];
 
     try {
-      logs.push('1. جاري البحث الحي عبر الإنترنت عن السبب الجذري للأخطاء المرصودة...');
+      logs.push('1. جاري تشغيل محرك البحث الجذري المجاني لتحليل الأخطاء المرصودة...');
       setRepairStepLog([...logs]);
 
-      const resp = await fetch('/api/repair-search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          errors: diagReport.issues.map((i) => `${i.code}: ${i.titleAr} - ${i.detailAr}`),
-          vid: queryVid,
-          pid: queryPid,
-          controller: queryController,
-          product: queryProduct,
-        }),
+      const planData = await searchRootCauseRepairFree({
+        errors: diagReport.issues.map((i) => `${i.code}: ${i.titleAr} - ${i.detailAr}`),
+        vid: queryVid,
+        pid: queryPid,
+        controller: queryController,
+        product: queryProduct,
       });
-      const planData = await resp.json();
-      if (resp.ok) {
-        setRepairPlan(planData as RepairSearchResult);
-        logs.push('2. تم جلب خطة المعالجة والأدوات الموثقة من المصادر الحية.');
-      } else {
-        logs.push(`2. تنبيه البحث: ${planData.error || 'تعذر جلب نتائج الويب، جاري تطبيق المعالجة المحلية.'}`);
-      }
+
+      setRepairPlan(planData);
+      logs.push('2. تم تجهيز خطة المعالجة الجذرية والمراجع الموثقة.');
       setRepairStepLog([...logs]);
 
       // Clean up any leftover .flashmaster_diag_* files
@@ -278,6 +644,9 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
         setRepairFinalConfirmed(false);
       }
       setRepairStepLog([...logs]);
+    } catch (err) {
+      logs.push(`تعذر إتمام خطوة المعالجة: ${err instanceof Error ? err.message : 'خطأ غير متوقع'}`);
+      setRepairStepLog([...logs]);
     } finally {
       setSearchingRepair(false);
     }
@@ -285,23 +654,34 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Section 1: Current Firmware & Hardware IDs */}
+      {/* Section 1: Current Firmware, Hardware IDs, Free Search & Extract Action */}
       <div className="fluent-glass rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-white">السوفت وير والفحص الجذري للفلاشة</h2>
+            <h2 className="text-lg font-bold text-white">السوفت وير، الاستخراج، والفحص الجذري للفلاشة</h2>
             <p className="text-xs sm:text-sm text-sky-100/75 mt-0.5">
-              قراءة بيانات شريحة التحكم (VID/PID) والبحث الحي على الإنترنت بدون أي نتائج وهمية.
+              بحث مجاني متعدد المصادر بدون أخطاء شبكة، استخراج وحفظ بيانات السوفت وير، وفحص سلامة الفلاشة الحقيقي.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onRequestWebUsb}
-            className="inline-flex items-center gap-2 rounded-xl border border-sky-300/40 bg-sky-500/20 px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-sky-500/35 transition cursor-pointer"
-          >
-            <Usb className="h-4 w-4 text-sky-300" />
-            قراءة شريحة الفلاشة (WebUSB)
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSearchSettingsOpen(true)}
+              className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/20 transition cursor-pointer"
+            >
+              <Settings2 className="h-4 w-4 text-sky-300" />
+              إعدادات البحث المجاني (اختياري)
+              {hasSavedKey && <span className="text-emerald-300">· مفتاح مفعّل</span>}
+            </button>
+            <button
+              type="button"
+              onClick={onRequestWebUsb}
+              className="inline-flex items-center gap-2 rounded-xl border border-sky-300/40 bg-sky-500/20 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-500/35 transition cursor-pointer"
+            >
+              <Usb className="h-4 w-4 text-sky-300" />
+              قراءة شريحة الفلاشة (WebUSB)
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
@@ -364,15 +744,63 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
             </button>
             <button
               type="button"
+              onClick={handleExtractFirmware}
+              disabled={extracting}
+              className="inline-flex items-center gap-2 rounded-xl border border-emerald-300/40 bg-emerald-500/20 px-4 py-2 text-xs sm:text-sm font-bold text-emerald-100 hover:bg-emerald-500/35 disabled:opacity-50 transition cursor-pointer"
+            >
+              <HardDriveDownload className={`h-4 w-4 ${extracting ? 'animate-bounce' : ''}`} />
+              {extracting ? 'جاري استخراج السوفت وير...' : 'استخراج السوفت وير'}
+            </button>
+            <button
+              type="button"
               onClick={handleFirmwareSearch}
               disabled={searchingFirmware}
               className="inline-flex items-center gap-2 rounded-xl bg-sky-400 px-4 py-2 text-xs sm:text-sm font-bold text-slate-950 hover:bg-sky-300 disabled:opacity-50 transition cursor-pointer"
             >
               <Search className="h-4 w-4" />
-              {searchingFirmware ? 'جاري البحث الحي على الإنترنت...' : 'البحث عن ملف سوفت الفلاشة الأصلي على الإنترنت'}
+              {searchingFirmware ? 'جاري البحث المجاني...' : 'البحث عن ملف سوفت الفلاشة الأصلي على الإنترنت'}
             </button>
           </div>
         </div>
+
+        {extractProgressText && (
+          <div className="rounded-xl border border-sky-300/35 bg-sky-500/15 px-4 py-2.5 text-xs font-bold text-sky-100">
+            {extractProgressText}
+          </div>
+        )}
+
+        {extractNotice && (
+          <div
+            className={`rounded-xl border px-4 py-3 text-xs space-y-2 ${
+              extractNotice.type === 'success'
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100'
+                : extractNotice.type === 'info'
+                  ? 'border-sky-300/40 bg-sky-500/15 text-sky-100'
+                  : 'border-amber-300/40 bg-amber-500/15 text-amber-100'
+            }`}
+          >
+            <p className="leading-relaxed">{extractNotice.text}</p>
+            {!bridge.connected && (
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={handleExportBrowserHardwareDescriptor}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-400 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-300 transition cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  تصدير توصيف الجهاز الحقيقي (flash-device-info.json)
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenBridgeModal}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/20 transition cursor-pointer"
+                >
+                  تشغيل local-bridge.mjs للاستخراج الكامل
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {firmwareSearchError && (
           <div className="rounded-xl border border-rose-400/40 bg-rose-500/15 px-4 py-3 text-xs text-rose-100">
@@ -384,9 +812,14 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
       {/* Section 2: Verified Live Firmware Results + Pre-Flash Install */}
       {firmwareResult && (
         <div className="fluent-glass rounded-2xl p-5 space-y-4">
-          <div className="flex items-center gap-2.5">
-            <Cpu className="h-5 w-5 text-sky-300" />
-            <h3 className="text-base font-bold text-white">نتيجة البحث الحي عن السوفت وير</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <Cpu className="h-5 w-5 text-sky-300" />
+              <h3 className="text-base font-bold text-white">نتيجة البحث الحي عن السوفت وير</h3>
+            </div>
+            {searchEngineUsed && (
+              <span className="text-[11px] font-medium text-sky-200">{searchEngineUsed}</span>
+            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -497,13 +930,132 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
                 <Upload className="h-4 w-4" />
                 تثبيت
               </button>
-              {flashStatus && <span className="text-xs text-amber-200">{flashStatus}</span>}
+              {flashStatus && (
+                <span className={`text-xs ${flashStatus.ok ? 'text-emerald-300' : 'text-amber-200'}`}>
+                  {flashStatus.text}
+                </span>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* Section 3: Flash Health Diagnostics & Root-Cause Repair */}
+      {/* Section 3: Saved / Extracted Firmware Library ("الملفات المستخرجة والمحفوظة") */}
+      <div className="fluent-glass rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-white flex items-center gap-2">
+              <FolderArchive className="h-5 w-5 text-sky-300" />
+              الملفات المستخرجة والمحفوظة
+            </h3>
+            <p className="text-xs text-slate-300 mt-0.5">
+              مكتبة محلية دائمة في المتصفح (IndexedDB) لحفظ حزم السوفت المستخرجة أو المحملة من جهازك والتحقق من بصمتها قبل التثبيت.
+            </p>
+          </div>
+
+          <div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".exe,.msi,.bin,.rom,.zip,.fmpkg,.json"
+              onChange={handleImportFirmwareFile}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-2 rounded-xl border border-sky-300/40 bg-sky-500/20 px-4 py-2 text-xs font-bold text-white hover:bg-sky-500/35 transition cursor-pointer"
+            >
+              <FilePlus2 className="h-4 w-4 text-sky-300" />
+              اختيار ملف سوفت محفوظ من الجهاز
+            </button>
+          </div>
+        </div>
+
+        {libraryActionMsg && (
+          <div
+            className={`rounded-xl border px-4 py-2.5 text-xs ${
+              libraryActionMsg.ok
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100'
+                : 'border-amber-300/40 bg-amber-500/15 text-amber-100'
+            }`}
+          >
+            {libraryActionMsg.text}
+          </div>
+        )}
+
+        {savedLibrary.length === 0 ? (
+          <div className="rounded-xl border border-white/10 bg-slate-950/35 p-6 text-center text-xs text-slate-300">
+            لا توجد ملفات سوفت مستخرجة أو محفوظة بعد. استخدم زر <strong>&quot;استخراج السوفت وير&quot;</strong> أو <strong>&quot;اختيار ملف سوفت محفوظ من الجهاز&quot;</strong>.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {savedLibrary.map((item) => (
+              <div
+                key={item.id}
+                className="rounded-xl border border-white/15 bg-slate-950/45 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+              >
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-bold text-white font-mono-tabular break-all">
+                      {item.fileName}
+                    </span>
+                    <span className="text-[11px] text-sky-200">
+                      · {item.sourceType === 'extracted' ? 'مستخرج' : item.sourceType === 'imported' ? 'محمّل من الجهاز' : 'توصيف جهاز'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 tabular-nums">
+                    <span>VID/PID: <strong className="font-mono-tabular text-sky-200" dir="ltr">{item.vid} / {item.pid}</strong></span>
+                    <span>·</span>
+                    <span>الإصدار: <strong className="text-white">{item.version || 'غير محدد'}</strong></span>
+                    <span>·</span>
+                    <span>السنة: <strong className="text-white">{item.releaseYear || 'غير محدد'}</strong></span>
+                    <span>·</span>
+                    <span>الحجم: <strong className="font-mono-tabular text-white">{formatBytes(item.sizeBytes)}</strong></span>
+                    <span>·</span>
+                    <span>التاريخ: <strong className="text-slate-200">{formatDateAr(item.extractedAt)}</strong></span>
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-emerald-200/90 break-all" dir="ltr">
+                    SHA-256: {item.sha256}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleInstallSavedItem(item)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-400 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-300 transition cursor-pointer"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    تثبيت الآن
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerDownloadBuffer(item.fileBuffer, item.fileName)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20 transition cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    تنزيل
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteFirmwareItem(item.id);
+                      setSavedLibrary(await listFirmwareItems());
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl border border-rose-400/35 bg-rose-500/15 px-2.5 py-2 text-xs font-semibold text-rose-100 hover:bg-rose-500/35 transition cursor-pointer"
+                    aria-label={`حذف ${item.fileName}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Section 4: Flash Health Diagnostics & Root-Cause Repair */}
       <div className="fluent-glass rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -680,6 +1232,71 @@ export const FirmwareTab: React.FC<FirmwareTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Optional Free Search Settings Modal */}
+      {searchSettingsOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4">
+          <div className="fluent-modal w-full max-w-md rounded-2xl p-6 text-slate-100 space-y-4">
+            <div className="flex items-center justify-between border-b border-white/15 pb-3">
+              <h3 className="text-base font-bold text-white">إعدادات البحث المجاني (اختياري)</h3>
+              <button
+                type="button"
+                onClick={() => setSearchSettingsOpen(false)}
+                className="rounded-lg p-1.5 text-slate-300 hover:bg-white/10 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-200 leading-relaxed">
+              يعمل البحث مجاناً تماماً بدون أي مفتاح عبر المصادر المفتوحة (GitHub و DuckDuckGo وقاعدة USB). يمكنك اختيارياً حفظ مفتاح Gemini المجاني الخاص بك من Google AI Studio محلياً في المتصفح (<span className="font-mono-tabular">localStorage</span>) للحصول على بحث أعمق عبر Google Search Grounding.
+            </p>
+            <div>
+              <label htmlFor="gemini-free-key" className="block text-xs font-bold text-sky-200 mb-1.5">
+                مفتاح Google AI Studio Gemini المجاني (اختياري)
+              </label>
+              <input
+                id="gemini-free-key"
+                type="password"
+                dir="ltr"
+                value={geminiKeyInput}
+                onChange={(e) => setGeminiKeyInput(e.target.value)}
+                placeholder="AIza..."
+                className="w-full rounded-xl border border-white/25 bg-slate-950/70 px-3.5 py-2.5 text-sm font-mono-tabular text-white focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setGeminiKeyInput('');
+                  saveGeminiKey('');
+                  setHasSavedKey(false);
+                  setSearchSettingsOpen(false);
+                }}
+                className="rounded-xl border border-rose-400/35 bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 cursor-pointer"
+              >
+                مسح المفتاح
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSearchSettingsOpen(false)}
+                  className="rounded-xl border border-white/20 bg-white/10 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveSearchSettings}
+                  className="rounded-xl bg-sky-400 px-5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-300 cursor-pointer"
+                >
+                  حفظ الإعدادات
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

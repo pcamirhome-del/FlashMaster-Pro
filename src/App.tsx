@@ -24,6 +24,7 @@ export default function App() {
     repairVolume,
     quickFormatPartition,
     streamBridgeNdjson,
+    extractFirmwareViaBridge,
     flashFirmwareViaBridge,
   } = useLocalBridge();
 
@@ -110,11 +111,13 @@ export default function App() {
               usbInfo={usbInfo}
               bridge={bridge}
               rootHandle={rootHandle}
+              summary={summary}
               onRequestWebUsb={() => void requestUsbDevice()}
               onSetManualUsb={setManualUsbInfo}
               onRunIntegrityScan={runIntegrityScan}
               onRunBridgeChkdsk={runChkdsk}
               onRepairVolume={repairVolume}
+              onExtractFirmware={extractFirmwareViaBridge}
               onFlashFirmware={flashFirmwareViaBridge}
               onOpenBridgeModal={() => setBridgeModalOpen(true)}
               onMountDrive={() => void mountDirectory()}

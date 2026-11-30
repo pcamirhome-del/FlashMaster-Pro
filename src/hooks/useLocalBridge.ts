@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { BridgeStatus, UsbHardwareInfo, VolumePartitionInfo } from '../types/flashmaster';
+import type {
+  BridgeStatus,
+  FirmwareExtractionResult,
+  UsbHardwareInfo,
+  VolumePartitionInfo,
+} from '../types/flashmaster';
 import { LOCAL_BRIDGE_URL } from '../utils/localBridgeSource';
+import { safeFetchJson } from '../utils/safeFetch';
 
 const INITIAL_STATUS: BridgeStatus = {
   connected: false,
@@ -21,49 +27,40 @@ export function useLocalBridge() {
     if (!silent) {
       setBridge((prev) => ({ ...prev, checking: true, lastError: null }));
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2200);
-    try {
-      const healthRes = await fetch(`${LOCAL_BRIDGE_URL}/health`, {
-        signal: controller.signal,
-        mode: 'cors',
-      });
-      if (!healthRes.ok) throw new Error(`HTTP ${healthRes.status}`);
-      const health = (await healthRes.json()) as {
-        ok: boolean;
-        platform: string;
-        nodeVersion: string;
-        hostname: string;
-      };
 
-      const drivesRes = await fetch(`${LOCAL_BRIDGE_URL}/drives`, { mode: 'cors' });
-      const drivesData = (await drivesRes.json()) as {
-        drives?: VolumePartitionInfo[];
-        usbDevices?: UsbHardwareInfo[];
-      };
+    const healthRes = await safeFetchJson<{
+      ok?: boolean;
+      platform?: string;
+      nodeVersion?: string;
+      hostname?: string;
+    }>(`${LOCAL_BRIDGE_URL}/health`, { mode: 'cors', timeoutMs: 2200 });
 
-      setBridge({
-        connected: true,
-        checking: false,
-        url: LOCAL_BRIDGE_URL,
-        osPlatform: health.platform || 'win32',
-        nodeVersion: health.nodeVersion || '',
-        hostname: health.hostname || '',
-        drives: Array.isArray(drivesData.drives) ? drivesData.drives : [],
-        usbDevices: Array.isArray(drivesData.usbDevices) ? drivesData.usbDevices : [],
-        lastError: null,
-      });
-      return true;
-    } catch {
+    if (!healthRes.ok || !healthRes.data?.ok) {
       setBridge((prev) => ({
         ...INITIAL_STATUS,
         checking: false,
         lastError: silent ? prev.lastError : 'المساعد المحلي غير متصل على المنفذ 4789',
       }));
       return false;
-    } finally {
-      clearTimeout(timer);
     }
+
+    const drivesRes = await safeFetchJson<{
+      drives?: VolumePartitionInfo[];
+      usbDevices?: UsbHardwareInfo[];
+    }>(`${LOCAL_BRIDGE_URL}/drives`, { mode: 'cors', timeoutMs: 5000 });
+
+    setBridge({
+      connected: true,
+      checking: false,
+      url: LOCAL_BRIDGE_URL,
+      osPlatform: healthRes.data.platform || 'win32',
+      nodeVersion: healthRes.data.nodeVersion || '',
+      hostname: healthRes.data.hostname || '',
+      drives: drivesRes.ok && Array.isArray(drivesRes.data?.drives) ? drivesRes.data.drives : [],
+      usbDevices: drivesRes.ok && Array.isArray(drivesRes.data?.usbDevices) ? drivesRes.data.usbDevices : [],
+      lastError: null,
+    });
+    return true;
   }, []);
 
   useEffect(() => {
@@ -71,65 +68,48 @@ export function useLocalBridge() {
   }, [checkBridge]);
 
   const openInExplorer = useCallback(async (filePath: string): Promise<{ ok: boolean; error?: string }> => {
-    try {
-      const res = await fetch(`${LOCAL_BRIDGE_URL}/open-explorer`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filePath }),
-      });
-      const data = await res.json();
-      if (!res.ok) return { ok: false, error: data.error || 'تعذر فتح المجلد' };
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بالمساعد المحلي' };
-    }
+    const res = await safeFetchJson<{ ok?: boolean; error?: string }>(`${LOCAL_BRIDGE_URL}/open-explorer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filePath }),
+    });
+    if (!res.ok) return { ok: false, error: res.error || 'تعذر فتح المجلد' };
+    return { ok: true };
   }, []);
 
   const runChkdsk = useCallback(async (driveLetter: string): Promise<{ ok: boolean; output?: string; error?: string }> => {
-    try {
-      const res = await fetch(`${LOCAL_BRIDGE_URL}/chkdsk`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ driveLetter }),
-      });
-      const data = await res.json();
-      if (!res.ok) return { ok: false, error: data.error || 'فشل تشغيل فحص القرص' };
-      return { ok: true, output: data.output };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بالمساعد المحلي' };
-    }
+    const res = await safeFetchJson<{ ok?: boolean; output?: string; error?: string }>(`${LOCAL_BRIDGE_URL}/chkdsk`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ driveLetter }),
+      timeoutMs: 60000,
+    });
+    if (!res.ok) return { ok: false, error: res.error || 'فشل تشغيل فحص القرص' };
+    return { ok: true, output: res.data?.output };
   }, []);
 
   const repairVolume = useCallback(async (driveLetter: string): Promise<{ ok: boolean; output?: string; error?: string }> => {
-    try {
-      const res = await fetch(`${LOCAL_BRIDGE_URL}/repair-volume`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ driveLetter }),
-      });
-      const data = await res.json();
-      if (!res.ok) return { ok: false, error: data.error || 'فشل تنفيذ الإصلاح' };
-      return { ok: true, output: data.output };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بالمساعد المحلي' };
-    }
+    const res = await safeFetchJson<{ ok?: boolean; output?: string; error?: string }>(`${LOCAL_BRIDGE_URL}/repair-volume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ driveLetter }),
+      timeoutMs: 60000,
+    });
+    if (!res.ok) return { ok: false, error: res.error || 'فشل تنفيذ الإصلاح' };
+    return { ok: true, output: res.data?.output };
   }, []);
 
   const quickFormatPartition = useCallback(
     async (driveLetter: string, fileSystem: string): Promise<{ ok: boolean; message?: string; error?: string }> => {
-      try {
-        const res = await fetch(`${LOCAL_BRIDGE_URL}/format-quick`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ driveLetter, fileSystem, confirmToken: 'CONFIRM_FORMAT' }),
-        });
-        const data = await res.json();
-        if (!res.ok) return { ok: false, error: data.error || 'فشل الفورمات' };
-        await checkBridge(true);
-        return { ok: true, message: data.message };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بالمساعد المحلي' };
-      }
+      const res = await safeFetchJson<{ ok?: boolean; message?: string; error?: string }>(`${LOCAL_BRIDGE_URL}/format-quick`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ driveLetter, fileSystem, confirmToken: 'CONFIRM_FORMAT' }),
+        timeoutMs: 60000,
+      });
+      if (!res.ok) return { ok: false, error: res.error || 'فشل الفورمات' };
+      await checkBridge(true);
+      return { ok: true, message: res.data?.message };
     },
     [checkBridge]
   );
@@ -148,8 +128,15 @@ export function useLocalBridge() {
         signal,
       });
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error((errData as { error?: string }).error || `HTTP ${res.status}`);
+        const text = await res.text().catch(() => '');
+        let errMsg = `HTTP ${res.status}`;
+        try {
+          const parsed = JSON.parse(text) as { error?: string };
+          if (parsed.error) errMsg = parsed.error;
+        } catch {
+          // ignore non-json error body
+        }
+        throw new Error(errMsg);
       }
       if (!res.body) return;
       const reader = res.body.getReader();
@@ -176,20 +163,57 @@ export function useLocalBridge() {
     [checkBridge]
   );
 
-  const flashFirmwareViaBridge = useCallback(
-    async (packagePath: string, expectedSha256: string): Promise<{ ok: boolean; message?: string; actualSha256?: string; error?: string }> => {
-      try {
-        const res = await fetch(`${LOCAL_BRIDGE_URL}/flash-firmware`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ packagePath, expectedSha256 }),
-        });
-        const data = await res.json();
-        if (!res.ok) return { ok: false, error: data.error, actualSha256: data.actualSha256 };
-        return { ok: true, message: data.message, actualSha256: data.actualSha256 };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بالمساعد المحلي' };
+  const extractFirmwareViaBridge = useCallback(
+    async (params: {
+      driveLetter?: string;
+      vid?: string;
+      pid?: string;
+      controller?: string;
+    }): Promise<FirmwareExtractionResult> => {
+      const res = await safeFetchJson<FirmwareExtractionResult>(`${LOCAL_BRIDGE_URL}/extract-firmware`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+        timeoutMs: 30000,
+      });
+      if (!res.ok || !res.data) {
+        return { ok: false, error: res.error || 'تعذر استخراج السوفت وير عبر المساعد المحلي.' };
       }
+      return res.data;
+    },
+    []
+  );
+
+  const flashFirmwareViaBridge = useCallback(
+    async (params: {
+      packagePath?: string;
+      expectedSha256?: string;
+      fileBase64?: string;
+      fileName?: string;
+    }): Promise<{ ok: boolean; message?: string; actualSha256?: string; error?: string }> => {
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        message?: string;
+        actualSha256?: string;
+        error?: string;
+      }>(`${LOCAL_BRIDGE_URL}/flash-firmware`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+        timeoutMs: 30000,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: res.error || res.data?.error || 'فشل التحقق أو التثبيت عبر المساعد المحلي.',
+          actualSha256: res.data?.actualSha256,
+        };
+      }
+      return {
+        ok: true,
+        message: res.data?.message,
+        actualSha256: res.data?.actualSha256,
+      };
     },
     []
   );
@@ -202,6 +226,7 @@ export function useLocalBridge() {
     repairVolume,
     quickFormatPartition,
     streamBridgeNdjson,
+    extractFirmwareViaBridge,
     flashFirmwareViaBridge,
   };
 }
